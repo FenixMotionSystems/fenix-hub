@@ -57,6 +57,7 @@ body.settings-mode {
 /* ── Glass shell ─────────────────────────────────────────────────────────── */
 
 .hub {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -381,6 +382,28 @@ button:active { opacity: 0.65; }
 
 /* ── Content panels ───────────────────────────────────────────────────────── */
 
+/* Copy confirmation under the cards. Absolute inside the hub shell so it never
+   scrolls with the card row and never steals room from the grid. */
+.copy-notice {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 3px;
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.2;
+  text-align: center;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.copy-notice.visible { opacity: 1; color: var(--accent); }
+.hub.collapsed .copy-notice { display: none; }
+
 .tab-panel {
   flex: 1;
   overflow-x: auto;
@@ -583,6 +606,14 @@ button:active { opacity: 0.65; }
 .card-wrap:hover .btn-delete { opacity: 1; }
 .card-wrap:has(.image-card) .btn-delete { opacity: 0.65; }
 .btn-delete:hover { border-color: var(--danger); color: var(--danger); opacity: 1 !important; }
+
+.btn-copy {
+  background: rgba(255,255,255,0.05); color: var(--text-mid);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 3px 9px;
+  font-size: 10px; font-weight: 500; justify-content: center;
+}
+.btn-copy:hover { background: rgba(255,255,255,0.10); color: var(--text); opacity: 1; }
 
 .btn-broadcast {
   background: var(--accent-dim); color: var(--accent);

@@ -1,12 +1,16 @@
 import { invoke as tauriInvoke, convertFileSrc } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen as tauriListen } from '@tauri-apps/api/event';
+import { t } from './i18n';
 import './style.css';
 
 // ── Browser/Tauri detection ───────────────────────────────────────────────────
 
 const IS_TAURI = '__TAURI_INTERNALS__' in window;
 const IS_ANDROID = navigator.userAgent.toLowerCase().includes('android');
+// Native drag-out (OLE DoDragDrop) only exists on Windows. Linux goes through
+// the WebView's own drag source, which delivers text/uri-list.
+const IS_WINDOWS = /windows/i.test(navigator.userAgent);
 
 async function invoke<T>(cmd: string, args?: unknown): Promise<T> {
   if (IS_TAURI) return tauriInvoke<T>(cmd, args as Record<string, unknown>);
@@ -268,6 +272,11 @@ interface TransportCapabilities {
   wifi_direct_peers?: string[];
   handoff_candidates?: string[];
 }
+interface PublishEndedPayload {
+  content_ids: string[];
+  /** `lifetime` (5-minute safety window) or `network` (LAN changed). */
+  reason: string;
+}
 interface FirewallStatus {
   active: boolean;
   rule_present: boolean;
@@ -291,6 +300,14 @@ const dragPayloadCache = new Map<string, DragPayload>();
 let relayoutFrame = 0;
 let windowRelayoutHandlersInstalled = false;
 let windowModeTransitioning = false;
+// Last viewport signature the hub was rendered for. A focus/visibility change
+// without a size change must not rebuild the cards: doing so replaced the DOM
+// node between mousedown and mouseup and the first click was lost (reported
+// 2026-12-09: "hacen falta 2 clics").
+let renderedLayoutSignature = '';
+// While the user is pressing, re-rendering would swap the element under the
+// pointer; defer it to pointerup.
+let pointerInteraction = false;
 
 const DEVICE_TYPES: { id: string; label: string; icon: () => string }[] = [
   { id: 'desktop', label: 'Desktop',  icon: () => svg(18,'0 0 20 18','<rect x="1" y="1" width="18" height="13" rx="2" stroke-width="1.5"/><line x1="6" y1="17" x2="14" y2="17" stroke-width="1.5"/><line x1="10" y1="14" x2="10" y2="17" stroke-width="1.5"/>') },
@@ -327,6 +344,11 @@ function refreshHubLayout() {
   }
   void root.getBoundingClientRect();
   updateHeader();
+
+  const signature = `${window.innerWidth}x${window.innerHeight}:${collapsed ? 'pill' : 'full'}`;
+  if (signature === renderedLayoutSignature) return;
+  if (pointerInteraction) return;
+  renderedLayoutSignature = signature;
   renderTab(activeTab);
 }
 
@@ -351,6 +373,18 @@ async function init() {
 
   // Block browser context menu — this is a native-style app, not a webpage
   document.addEventListener('contextmenu', e => e.preventDefault());
+
+  // Re-rendering while a button is pressed loses the click (the DOM node is
+  // replaced between mousedown and mouseup). Track the press and re-layout
+  // afterwards instead.
+  document.addEventListener('pointerdown', () => { pointerInteraction = true; }, { passive: true, capture: true });
+  const endPointerInteraction = () => {
+    if (!pointerInteraction) return;
+    pointerInteraction = false;
+    scheduleHubRelayout();
+  };
+  document.addEventListener('pointerup', endPointerInteraction, { passive: true, capture: true });
+  document.addEventListener('pointercancel', endPointerInteraction, { passive: true, capture: true });
   // Keep hub scale fixed: disable browser/webview zoom shortcuts and gestures.
   document.addEventListener('wheel', (event) => {
     if (event.ctrlKey || event.metaKey) event.preventDefault();
@@ -882,6 +916,21 @@ function setupEventListeners() {
     updateHeader();
     renderPeerContent();
   });
+  // The core stopped emission by itself (5-minute safety window or LAN change).
+  // Without this the card kept saying "Parar" and stayed `live`.
+  listen<PublishEndedPayload>('publish-ended', ({ payload }) => {
+    const ended = new Set(payload?.content_ids ?? []);
+    if (ended.size === 0) {
+      publishedIds.clear();
+    } else {
+      for (const id of ended) publishedIds.delete(id);
+    }
+    updateHeader();
+    renderLocalContent();
+    showToast(payload?.reason === 'network'
+      ? t('publish.ended_network')
+      : t('publish.ended_lifetime'));
+  });
   listen<string>('peer-offline', ({ payload: deviceName }) => {
     presenceDevices.delete(deviceName);
     // Remove from onlineDevices only if they also have no active content
@@ -1028,6 +1077,9 @@ function renderHub() {
 
       <div class="tab-panel active" id="panel-local"></div>
       <div class="tab-panel"        id="panel-red"></div>
+
+      <!-- Copy confirmation: small, under the cards -->
+      <p class="copy-notice" id="copy-notice" role="status" aria-live="polite"></p>
     </div>`;
 
   // Tabs
@@ -1453,12 +1505,16 @@ function renderLocalContent() {
 
   container.innerHTML = `<div class="card-grid">${localContent.map(item => {
     const pub = publishedIds.has(item.id);
+    // One click copies: a dedicated button so it is obvious, instead of relying
+    // on clicking the preview text.
+    const copyBtn = `<button class="btn-copy" data-id="${item.id}" data-action="copy" title="${escapeAttr(t('copy.title'))}">${iconCopy(9)} ${t('copy.button')}</button>`;
     const actionBtns = pub
-      ? `${canUseDirectMode
+      ? `${copyBtn}${canUseDirectMode
           ? `<button class="btn-direct-mode" data-id="${item.id}" data-action="direct-mode" title="Modo directo AirDrop">${iconWifi(9)} Directo</button>`
           : ''}
           <button class="btn-stop" data-id="${item.id}" data-action="stop">■ Parar</button>`
       : [
+          copyBtn,
           `<button class="btn-broadcast" data-id="${item.id}" data-action="broadcast">${iconBroadcast(9)} Todos</button>`,
           ...onlineDevices.map(d =>
             `<button class="btn-direct" data-id="${item.id}" data-action="direct" data-device="${escapeHtml(d)}">${iconDevice(9)} ${escapeHtml(d)}</button>`
@@ -1490,7 +1546,7 @@ function renderLocalContent() {
 
     return `
     <div class="card-wrap">
-      <div class="content-card${pub ? ' broadcasting' : ''}${isImg ? ' image-card' : ''}" data-id="${item.id}" draggable="${item.content_type === 'text' ? 'true' : 'false'}">
+      <div class="content-card${pub ? ' broadcasting' : ''}${isImg ? ' image-card' : ''}" data-id="${item.id}" draggable="${item.content_type === 'text' || !IS_WINDOWS ? 'true' : 'false'}">
         ${topContent}
         ${metaRow}
         ${actionsRow}
@@ -1508,6 +1564,11 @@ function renderLocalContent() {
       if (action === 'direct-mode') {
         if (!directModeSupported()) { showToast('Modo Directo no disponible en este equipo.'); return; }
         openDirectModeModal(id);
+        return;
+      }
+      if (action === 'copy') {
+        const item = localContent.find(i => i.id === id);
+        if (item) await copyLocalItem(item);
         return;
       }
       // Optimistic: update UI immediately, then invoke backend
@@ -1552,17 +1613,11 @@ function renderLocalContent() {
       }
       const item = localContent.find(i => i.id === card?.dataset.id);
       if (!item) return;
-      if (item.content_type === 'folder' && IS_TAURI) {
-        await invoke('extract_folder', { id: item.id }).catch(() => {});
-        return;
+      await copyLocalItem(item);
+      if (card) {
+        card.style.outline = '1px solid var(--accent)';
+        setTimeout(() => card.style.outline = '', 600);
       }
-      if (IS_TAURI) {
-        await invoke('write_local_to_clipboard', { id: item.id }).catch(() => {});
-      } else {
-        await navigator.clipboard.writeText(item.preview).catch(() => {});
-      }
-      card.style.outline = '1px solid var(--accent)';
-      setTimeout(() => card.style.outline = '', 600);
     });
   });
 
@@ -1579,7 +1634,10 @@ function renderLocalContent() {
       });
     }
 
-    if (id && item && item.content_type !== 'text') {
+    // Windows: WebView2 cannot turn asset:// URLs into CF_HDROP, so the drag is
+    // started natively (OLE). Linux: WebKitGTK's own drag source is used, which
+    // delivers text/uri-list to the target application.
+    if (IS_TAURI && IS_WINDOWS && id && item && item.content_type !== 'text') {
       let dragStartPoint: { x: number; y: number } | null = null;
       let nativeDragStarted = false;
 
@@ -1613,13 +1671,9 @@ function renderLocalContent() {
         try { cardEl.releasePointerCapture(event.pointerId); } catch (_) {}
         event.preventDefault();
 
-        if (IS_TAURI) {
-          invoke('start_native_file_drag', { id }).catch((err) => {
-            showToast(`No se pudo arrastrar: ${err}`);
-          });
-        } else {
-          showDragFallbackHint();
-        }
+        invoke('start_native_file_drag', { id }).catch((err) => {
+          showToast(t('drag.failed', { error: String(err) }));
+        });
       });
 
       const clearNativeDragStart = () => {
@@ -1630,26 +1684,101 @@ function renderLocalContent() {
       cardEl.addEventListener('pointercancel', clearNativeDragStart, { passive: true });
     }
 
-    // dragstart: text drags via HTML5; file/image/folder use native OLE drag
-    // to bypass WebView2's asset:// → CF_HDROP conversion gap.
+    // dragstart: hand real content to the target application.
+    //
+    // * text  → text/plain with the full text (not the truncated preview)
+    // * image / file / folder → text/uri-list pointing at the cached temp file
+    //   plus its path as text/plain, so editors, terminals and chat apps get
+    //   something usable instead of a generic arrow with no payload.
     cardEl.addEventListener('dragstart', (event) => {
       if ((event.target as HTMLElement).closest('button')) { event.preventDefault(); return; }
       if (!id || !item) { event.preventDefault(); return; }
 
+      const dataTransfer = (event as DragEvent).dataTransfer;
+      if (!dataTransfer) return;
+      dataTransfer.effectAllowed = 'copy';
+
       if (item.content_type === 'text') {
-        const dataTransfer = (event as DragEvent).dataTransfer;
-        if (!dataTransfer) return;
-        dataTransfer.effectAllowed = 'copy';
         dataTransfer.setData('text/plain', item.data_text || item.preview);
-        if (IS_TAURI) invoke('write_local_to_clipboard', { id }).catch(() => {});
         return;
       }
 
-      event.preventDefault();
+      if (IS_WINDOWS) {
+        // Native OLE drag owns the transfer on Windows.
+        event.preventDefault();
+        return;
+      }
+
+      const payload = dragPayloadCache.get(id);
+      if (payload?.uri_list) {
+        dataTransfer.setData('text/uri-list', payload.uri_list);
+      }
+      const text = payload?.text ?? item.file_name ?? item.preview;
+      dataTransfer.setData('text/plain', text);
+
+      // Payload warm-up is best effort; if it is not there yet, ask for it now
+      // (the drag already carries the text fallback, so nothing is lost).
+      if (!payload && IS_TAURI) void warmupDragPayload(id);
     });
   });
 
   attachDragScroll(document.getElementById('panel-local')!);
+}
+
+/// Copies a local card to the system clipboard and says what was copied.
+/// One click: the button, the preview or the thumbnail all end up here.
+async function copyLocalItem(item: ContentItem): Promise<void> {
+  try {
+    if (item.content_type === 'folder') {
+      if (!IS_TAURI) throw new Error('desktop only');
+      await invoke('extract_folder', { id: item.id });
+      showCopyNotice(t('copy.folder_hint'));
+      return;
+    }
+    if (IS_TAURI) {
+      await invoke('write_local_to_clipboard', { id: item.id });
+    } else {
+      await navigator.clipboard.writeText(item.preview);
+    }
+    showCopyNotice(copyNoticeFor(item));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('incomplete-transfer')) {
+      showToast(t('copy.incomplete'));
+    } else {
+      showToast(t('copy.failed', { error: message }));
+    }
+  }
+}
+
+function copyNoticeFor(item: ContentItem): string {
+  switch (item.content_type) {
+    case 'text':
+      return t('copy.text');
+    case 'image':
+      return t('copy.image');
+    case 'folder':
+      return t('copy.folder');
+    default:
+      return t('copy.file');
+  }
+}
+
+let copyNoticeTimer = 0;
+
+/// Small confirmation under the cards ("Texto copiado al portapapeles").
+function showCopyNotice(message: string): void {
+  const slot = document.getElementById('copy-notice');
+  if (!slot) {
+    showToast(message);
+    return;
+  }
+  slot.textContent = message;
+  slot.classList.add('visible');
+  window.clearTimeout(copyNoticeTimer);
+  copyNoticeTimer = window.setTimeout(() => {
+    slot.classList.remove('visible');
+  }, 3600);
 }
 
 // ── Direct Mode Modal ─────────────────────────────────────────────────────────
@@ -1996,6 +2125,12 @@ function renderPeerContent() {
         // If the peer is unreachable, remove stale content from the UI.
         // The backend also cleans up peer_store, but the frontend event
         // may not have arrived yet (mDNS cross-platform race).
+        if (msg.includes('incomplete-transfer')) {
+          btn.disabled = false;
+          btn.innerHTML = previousMarkup;
+          showToast(t('copy.incomplete'));
+          return;
+        }
         if (isPeerUnreachableError(msg)) {
           peerContent = peerContent.filter(p => p.content_id !== id);
           updateHeader();
