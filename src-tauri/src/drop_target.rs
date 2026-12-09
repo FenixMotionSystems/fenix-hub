@@ -384,8 +384,11 @@ fn register_fenix_drop_target_attempt(window: &tauri::WebviewWindow, attempt: u8
     const ALREADY_REGISTERED: windows::core::HRESULT = windows::core::HRESULT(0x80040101u32 as i32);
     let window_clone = window.clone();
     let _ = window.with_webview(move |_webview| {
+        // Tauri returns the HWND of its own `windows` crate version; this module
+        // talks to `windows` 0.61 directly, so rebuild the handle from the raw
+        // pointer instead of depending on both versions matching.
         let parent_hwnd = match window_clone.hwnd() {
-            Ok(h) => h,
+            Ok(h) => HWND(h.0 as _),
             Err(_) => {
                 tracing::warn!("Cannot get window HWND — drop interception disabled");
                 return;
@@ -490,6 +493,28 @@ unsafe fn alloc_cf_hdrop(path: &str) -> WinResult<HGLOBAL> {
 }
 
 #[cfg(target_os = "windows")]
+unsafe fn alloc_unicode_text(text: &str) -> WinResult<HGLOBAL> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0); // null terminator
+
+    let hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, wide.len() * 2)?;
+    let ptr = GlobalLock(hg);
+    if ptr.is_null() {
+        return Err(windows::core::Error::from_win32());
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+    let _ = GlobalUnlock(hg);
+    Ok(hg)
+}
+
+#[cfg(target_os = "windows")]
+const CF_UNICODETEXT_ID: u16 = 13;
+
+/// Drag payload handed to OLE: a file (CF_HDROP) and/or its path as text
+/// (CF_UNICODETEXT). Windows targets that only accept text (editors, chat
+/// inputs, browsers) stopped receiving anything because only CF_HDROP was
+/// exposed.
+#[cfg(target_os = "windows")]
 #[implement(IDataObject)]
 struct FileDataObject {
     path: String,
@@ -498,10 +523,14 @@ struct FileDataObject {
 #[cfg(target_os = "windows")]
 impl IDataObject_Impl for FileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
-        if unsafe { (*pformatetcin).cfFormat } != CF_HDROP.0 {
+        let format = unsafe { (*pformatetcin).cfFormat };
+        let hg = if format == CF_HDROP.0 {
+            unsafe { alloc_cf_hdrop(&self.get_impl().path)? }
+        } else if format == CF_UNICODETEXT_ID {
+            unsafe { alloc_unicode_text(&self.get_impl().path)? }
+        } else {
             return Err(windows::core::Error::from(DV_E_FORMATETC));
-        }
-        let hg = unsafe { alloc_cf_hdrop(&self.get_impl().path)? };
+        };
         let mut med: STGMEDIUM = unsafe { std::mem::zeroed() };
         med.tymed = TYMED_HGLOBAL.0 as u32;
         med.u.hGlobal = hg;
@@ -511,7 +540,8 @@ impl IDataObject_Impl for FileDataObject_Impl {
         Err(windows::core::Error::from(E_NOTIMPL_HR))
     }
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
-        if unsafe { (*pformatetc).cfFormat } == CF_HDROP.0 {
+        let format = unsafe { (*pformatetc).cfFormat };
+        if format == CF_HDROP.0 || format == CF_UNICODETEXT_ID {
             HRESULT(0)
         } else {
             DV_E_FORMATETC
@@ -569,20 +599,25 @@ impl IEnumFORMATETC_Impl for HdropEnumerator_Impl {
             .get_impl()
             .pos
             .load(std::sync::atomic::Ordering::Relaxed);
-        let fetched = if pos == 0 && celt > 0 {
-            unsafe {
-                *rgelt = FORMATETC {
-                    cfFormat: CF_HDROP.0,
-                    ptd: std::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0,
-                    lindex: -1,
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                };
+        let formats = [CF_HDROP.0, CF_UNICODETEXT_ID];
+        let fetched = if (pos as usize) < formats.len() && celt > 0 {
+            let take = celt.min((formats.len() - pos as usize) as u32);
+            for index in 0..take {
+                let format = formats[pos as usize + index as usize];
+                unsafe {
+                    *rgelt.add(index as usize) = FORMATETC {
+                        cfFormat: format,
+                        ptd: std::ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    };
+                }
             }
             self.get_impl()
                 .pos
-                .store(1, std::sync::atomic::Ordering::Relaxed);
-            1u32
+                .store(pos + take, std::sync::atomic::Ordering::Relaxed);
+            take
         } else {
             0u32
         };
@@ -602,7 +637,7 @@ impl IEnumFORMATETC_Impl for HdropEnumerator_Impl {
             .get_impl()
             .pos
             .fetch_add(celt, std::sync::atomic::Ordering::Relaxed);
-        if prev + celt <= 1 {
+        if prev + celt <= 2 {
             Ok(())
         } else {
             Err(windows::core::Error::from(HRESULT(1)))

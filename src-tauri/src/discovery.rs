@@ -5,6 +5,7 @@ use serde::Serialize;
 /// so the frontend can react in real time.
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, RwLock};
 
@@ -13,6 +14,10 @@ use fenix_hub_core::identity::GroupIdentity;
 use fenix_hub_core::protocol::Announcement;
 use fenix_hub_daemon::daemon::DaemonEvent;
 use fenix_hub_daemon::mdns::{start_discovery, start_presence_discovery};
+use fenix_hub_daemon::peer_tracker::{PeerTracker, DEFAULT_GONE_GRACE};
+
+/// How often pending removals are checked against their grace period.
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Tauri event payloads (must be Serialize for emit)
 
@@ -26,6 +31,32 @@ pub struct PeerContentPayload {
 pub struct PeerGonePayload {
     pub content_id: String,
     pub device_name: String,
+}
+
+/// Drops a peer card from the store and tells the frontend.
+async fn emit_peer_gone(
+    app: &AppHandle,
+    peer_store: &Arc<RwLock<std::collections::HashMap<String, (Announcement, IpAddr)>>>,
+    content_id: String,
+) {
+    // Resolve device_name from the peer store before removing, because the
+    // mDNS daemon sends an empty device_name on implicit removals.
+    let resolved_name = peer_store
+        .read()
+        .await
+        .get(&content_id)
+        .map(|(ann, _)| ann.device_name.clone())
+        .unwrap_or_default();
+    peer_store.write().await.remove(&content_id);
+    if let Some(win) = app.get_webview_window("hub") {
+        let _ = win.emit(
+            "peer-content-gone",
+            PeerGonePayload {
+                content_id,
+                device_name: resolved_name,
+            },
+        );
+    }
 }
 
 /// Start the discovery loop and bridge events to the Tauri frontend.
@@ -66,7 +97,24 @@ pub fn start(
     let own_device_name = identity.device_name.clone();
 
     tauri::async_runtime::spawn(async move {
-        while let Some(event) = rx.recv().await {
+        let mut tracker = PeerTracker::new(DEFAULT_GONE_GRACE);
+        let mut sweeper = tokio::time::interval(PEER_SWEEP_INTERVAL);
+
+        loop {
+            let event = tokio::select! {
+                event = rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+                // Resolve the grace period of pending removals.
+                _ = sweeper.tick() => {
+                    for content_id in tracker.poll(Instant::now()) {
+                        emit_peer_gone(&app, &peer_store, content_id).await;
+                    }
+                    continue;
+                }
+            };
+
             match event {
                 DaemonEvent::PeerContentAvailable {
                     announcement,
@@ -81,6 +129,9 @@ pub fn start(
                         continue;
                     }
                     let id = announcement.content_id.clone();
+                    // A re-announce inside the grace window rescues the card:
+                    // nothing is removed and the user never sees a blink.
+                    tracker.available(&id, Instant::now());
                     peer_store
                         .write()
                         .await
@@ -105,28 +156,25 @@ pub fn start(
                 DaemonEvent::PeerContentGone {
                     content_id,
                     device_name,
+                    explicit,
                 } => {
-                    // Resolve device_name from the peer store before removing,
-                    // because the mDNS daemon always sends an empty device_name.
-                    let resolved_name = if device_name.is_empty() {
-                        peer_store
-                            .read()
-                            .await
-                            .get(&content_id)
-                            .map(|(ann, _)| ann.device_name.clone())
-                            .unwrap_or_default()
-                    } else {
-                        device_name
-                    };
-                    peer_store.write().await.remove(&content_id);
-                    if let Some(win) = app.get_webview_window("hub") {
-                        let _ = win.emit(
-                            "peer-content-gone",
-                            PeerGonePayload {
-                                content_id,
-                                device_name: resolved_name,
-                            },
-                        );
+                    // The emitter said it stopped: drop the card now. A plain
+                    // mDNS removal gets the grace period so a lost heartbeat or
+                    // a re-announce cycle does not make the card blink.
+                    match tracker.gone(&content_id, explicit, Instant::now()) {
+                        Some(content_id) => {
+                            emit_peer_gone(&app, &peer_store, content_id).await;
+                        }
+                        None => {
+                            tracing::debug!(
+                                "peer content {content_id} removal pending grace period{}",
+                                if device_name.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (device {device_name})")
+                                }
+                            );
+                        }
                     }
                 }
                 DaemonEvent::DirectNotifyReceived {

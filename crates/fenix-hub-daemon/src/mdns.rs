@@ -7,17 +7,21 @@ use std::net::IpAddr;
 use tokio::sync::mpsc;
 
 use crate::daemon::DaemonEvent;
-use fenix_hub_core::protocol::{Announcement, MDNS_PRESENCE_TYPE, MDNS_SERVICE_TYPE};
+use fenix_hub_core::protocol::{
+    content_id_from_instance, Announcement, CONTENT_INSTANCE_PREFIX, GONE_INSTANCE_PREFIX,
+    MDNS_PRESENCE_TYPE, MDNS_SERVICE_TYPE,
+};
 
 /// Announces a content item via mDNS. Returns the service fullname for later unannounce.
 const TXT_CHUNK_SIZE: usize = 240;
 
-pub fn announce_content(
+fn register_announcement(
     mdns: &ServiceDaemon,
     announcement: &Announcement,
     local_ip: std::net::Ipv4Addr,
+    instance_prefix: &str,
 ) -> Result<String> {
-    let instance_name = format!("fenixhub-{}", announcement.content_id);
+    let instance_name = format!("{}{}", instance_prefix, announcement.content_id);
     let json = serde_json::to_string(announcement)?;
     let properties = json
         .as_bytes()
@@ -37,10 +41,60 @@ pub fn announce_content(
 
     let fullname = service.get_fullname().to_string();
     mdns.register(service)?;
+    Ok(fullname)
+}
+
+pub fn announce_content(
+    mdns: &ServiceDaemon,
+    announcement: &Announcement,
+    local_ip: std::net::Ipv4Addr,
+) -> Result<String> {
+    let fullname = register_announcement(mdns, announcement, local_ip, CONTENT_INSTANCE_PREFIX)?;
     tracing::info!(
         "mDNS: announced content {} ({})",
         announcement.content_id,
         announcement.preview
+    );
+    Ok(fullname)
+}
+
+/// Re-announces an already registered content item.
+///
+/// Registering the same service again pushes a fresh unsolicited response, so
+/// late-joining peers discover it without the unregister/re-register cycle that
+/// used to make every card blink on the other devices every 15 s.
+pub fn refresh_announcement(
+    mdns: &ServiceDaemon,
+    announcement: &Announcement,
+    local_ip: std::net::Ipv4Addr,
+) -> Result<String> {
+    let fullname = register_announcement(mdns, announcement, local_ip, CONTENT_INSTANCE_PREFIX)?;
+    tracing::debug!("mDNS: refreshed announcement for {}", announcement.content_id);
+    Ok(fullname)
+}
+
+/// Publishes the explicit end of an emission as a short-lived tombstone record.
+///
+/// Waiting for the mDNS cache to expire leaves the card on every peer for up to
+/// two minutes, and a single lost goodbye packet leaves it forever. The
+/// tombstone says "this content is over" in-band: same service type, same
+/// payload as the original announcement, `gone = true` and the
+/// `fenixhub-gone-` instance prefix. Receivers drop the card as soon as it is
+/// resolved.
+///
+/// The caller must unregister the returned fullname after a few seconds so the
+/// tombstone does not linger (`tokio::time::sleep(3s)` + `unannounce_content`).
+pub fn announce_content_gone(
+    mdns: &ServiceDaemon,
+    announcement: &Announcement,
+    local_ip: std::net::Ipv4Addr,
+) -> Result<String> {
+    let mut tombstone = announcement.clone();
+    tombstone.gone = true;
+    let fullname = register_announcement(mdns, &tombstone, local_ip, GONE_INSTANCE_PREFIX)?;
+    tracing::info!(
+        "mDNS: end of emission announced for {}",
+        announcement.content_id
     );
     Ok(fullname)
 }
@@ -309,10 +363,19 @@ fn start_discovery_mdns(
                                     announcement.device_name,
                                     peer_ip
                                 );
-                                let _ = event_tx.blocking_send(DaemonEvent::PeerContentAvailable {
-                                    announcement,
-                                    peer_ip,
-                                });
+                                let event = if announcement.gone {
+                                    DaemonEvent::PeerContentGone {
+                                        content_id: announcement.content_id.clone(),
+                                        device_name: announcement.device_name.clone(),
+                                        explicit: true,
+                                    }
+                                } else {
+                                    DaemonEvent::PeerContentAvailable {
+                                        announcement,
+                                        peer_ip,
+                                    }
+                                };
+                                let _ = event_tx.blocking_send(event);
                             }
                             Err(e) => {
                                 tracing::warn!("mDNS: failed to parse announcement JSON: {}", e);
@@ -326,11 +389,18 @@ fn start_discovery_mdns(
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    if let Some(instance) = fullname.split('.').next() {
-                        if let Some(content_id) = instance.strip_prefix("fenixhub-") {
+                    let Some(instance) = fullname.split('.').next() else {
+                        continue;
+                    };
+                    match content_id_from_instance(instance) {
+                        // A tombstone disappearing is expected — the explicit
+                        // "gone" event was already sent when it resolved.
+                        Some((_, true)) | None => {}
+                        Some((content_id, false)) => {
                             let _ = event_tx.blocking_send(DaemonEvent::PeerContentGone {
                                 content_id: content_id.to_string(),
                                 device_name: String::new(),
+                                explicit: false,
                             });
                         }
                     }
@@ -400,16 +470,20 @@ fn start_discovery_avahi(group_id: String, event_tx: mpsc::Sender<DaemonEvent>) 
             match fields[0] {
                 "=" if fields.len() >= 9 => {
                     let instance_name = fields[3];
-                    let content_id = match instance_name.strip_prefix("fenixhub-") {
-                        Some(id) => id.to_string(),
-                        None => continue,
-                    };
+                    let (content_id, is_tombstone) =
+                        match content_id_from_instance(instance_name) {
+                            Some(parsed) => (parsed.0.to_string(), parsed.1),
+                            None => continue,
+                        };
 
                     // Prefer IPv4; skip IPv6 duplicates
                     if fields[2] == "IPv6" {
                         continue;
                     }
-                    if seen.contains(&content_id) {
+                    // Tombstones must always be parsed: they are the explicit
+                    // end signal, and they also clear the "seen" guard so a
+                    // re-published item is reported again.
+                    if !is_tombstone && seen.contains(&content_id) {
                         continue;
                     }
 
@@ -441,6 +515,16 @@ fn start_discovery_avahi(group_id: String, event_tx: mpsc::Sender<DaemonEvent>) 
                         if announcement.group_id != group_id {
                             continue;
                         }
+                        if announcement.gone || is_tombstone {
+                            tracing::info!("avahi: peer content ended {}", content_id);
+                            seen.remove(&content_id);
+                            let _ = event_tx.blocking_send(DaemonEvent::PeerContentGone {
+                                content_id,
+                                device_name: announcement.device_name,
+                                explicit: true,
+                            });
+                            continue;
+                        }
                         tracing::info!(
                             "avahi: peer content from {} at {}",
                             announcement.device_name,
@@ -455,13 +539,18 @@ fn start_discovery_avahi(group_id: String, event_tx: mpsc::Sender<DaemonEvent>) 
                 }
                 "-" if fields.len() >= 4 => {
                     let instance_name = fields[3];
-                    if let Some(content_id) = instance_name.strip_prefix("fenixhub-") {
-                        tracing::info!("avahi: peer content gone {}", content_id);
-                        seen.remove(content_id);
-                        let _ = event_tx.blocking_send(DaemonEvent::PeerContentGone {
-                            content_id: content_id.to_string(),
-                            device_name: String::new(),
-                        });
+                    match content_id_from_instance(instance_name) {
+                        // The tombstone expiring is expected, not an extra event.
+                        Some((_, true)) | None => {}
+                        Some((content_id, false)) => {
+                            tracing::info!("avahi: peer content gone {}", content_id);
+                            seen.remove(content_id);
+                            let _ = event_tx.blocking_send(DaemonEvent::PeerContentGone {
+                                content_id: content_id.to_string(),
+                                device_name: String::new(),
+                                explicit: false,
+                            });
+                        }
                     }
                 }
                 _ => {}

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use base64::Engine;
@@ -11,10 +11,11 @@ use fenix_hub_core::content::{ContentData, ContentItem};
 use fenix_hub_core::identity::GroupIdentity;
 use fenix_hub_core::protocol::Announcement;
 use fenix_hub_core::server::{start_content_server, ContentStore};
-use fenix_hub_daemon::mdns::{announce_content, unannounce_content};
+use fenix_hub_daemon::mdns::{announce_content, announce_content_gone, unannounce_content};
 
 use crate::discovery;
 use crate::persist::{self, DeviceType};
+use crate::publish_guard::{self, wait_for_stop};
 use crate::state::HubState;
 use crate::temp_store;
 use crate::windowing;
@@ -22,8 +23,13 @@ use crate::windowing;
 const MAX_ANNOUNCEMENT_BYTES: usize = 1000;
 const MAX_ANNOUNCEMENT_FILE_NAME_CHARS: usize = 80;
 const MIN_ANNOUNCEMENT_PREVIEW_CHARS: usize = 24;
-const MAX_PUBLISH_LIFETIME: Duration = Duration::from_secs(10 * 60);
-const SERVER_GUARD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the end-of-emission tombstone stays on the wire before retracting.
+const GONE_TOMBSTONE_LIFETIME: Duration = Duration::from_secs(3);
+/// Download attempts for one peer payload before reporting a clear error.
+const PEER_PULL_ATTEMPTS: u8 = 2;
+const PEER_PULL_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Error prefix the frontend translates: the peer copy did not arrive whole.
+const PEER_INCOMPLETE_TRANSFER_PREFIX: &str = "incomplete-transfer";
 const RECEIVED_CACHE_MAX_FILES: usize = 25;
 
 #[cfg(target_os = "windows")]
@@ -329,14 +335,56 @@ fn parse_device_type(raw: Option<&str>, fallback: &DeviceType) -> DeviceType {
     }
 }
 
+/// Stops one announcement for good: publishes the explicit end-of-emission
+/// tombstone (so peers drop the card at once) and then removes the live record.
+///
+/// The mDNS goodbye alone is not enough: a single lost multicast packet leaves
+/// the card on every peer until the cache expires, which is what made the UI
+/// keep showing content that was no longer being emitted.
+pub(crate) async fn end_announcement(state: &HubState, rec: crate::state::AnnouncementRecord) {
+    end_announcement_with(&state.mdns, rec).await
+}
+
+async fn end_announcement_with(
+    mdns: &mdns_sd::ServiceDaemon,
+    rec: crate::state::AnnouncementRecord,
+) {
+    if let std::net::IpAddr::V4(ipv4) = rec.local_ip {
+        match announce_content_gone(mdns, &rec.announcement, ipv4) {
+            Ok(tombstone) => {
+                // Keep the tombstone on the wire long enough for peers to
+                // resolve it, then retract it so it does not linger.
+                let mdns = mdns.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(GONE_TOMBSTONE_LIFETIME).await;
+                    if let Err(error) = unannounce_content(&mdns, &tombstone) {
+                        tracing::debug!("Failed to retract tombstone {}: {}", tombstone, error);
+                    }
+                });
+            }
+            Err(error) => tracing::warn!(
+                "Failed to announce end of emission for {}: {}",
+                rec.announcement.content_id,
+                error
+            ),
+        }
+    }
+
+    if let Err(error) = unannounce_content(mdns, &rec.instance_name) {
+        tracing::warn!(
+            "Failed to unannounce {}: {}",
+            rec.announcement.content_id,
+            error
+        );
+    }
+}
+
 async fn stop_active_shares(state: &HubState) {
     stop_server_guard(state).await;
 
     let announcements: Vec<_> = state.active_announcements.write().await.drain().collect();
     for (_, rec) in announcements {
-        if let Err(error) = unannounce_content(&state.mdns, &rec.instance_name) {
-            tracing::warn!("Failed to unannounce during identity update: {}", error);
-        }
+        end_announcement(state, rec).await;
     }
 
     if let Some(tx) = state.server_shutdown.write().await.take() {
@@ -345,7 +393,22 @@ async fn stop_active_shares(state: &HubState) {
     *state.server_port.write().await = None;
 }
 
-async fn start_server_guard(state: &HubState) {
+/// Watches the 5-minute window and the LAN address while content is published.
+///
+/// On stop it tears the server down and emits `publish-ended` so the UI leaves
+/// the "live" state — the reason is part of the payload, so each platform can
+/// show its own message.
+async fn start_server_guard(state: &HubState, app: AppHandle) {
+    // The window starts with the first published item and is NOT extended by
+    // later publishes, exactly like the Android guard (measured from the
+    // oldest `publishedAt`). Restarting the clock on every publish would let a
+    // forgotten hub stay live forever.
+    if let Some(task) = state.server_guard_task.read().await.as_ref() {
+        if !task.is_finished() {
+            tracing::debug!("Publish guard already running: keeping the original window");
+            return;
+        }
+    }
     stop_server_guard(state).await;
 
     let Some(initial_ip) = local_ipv4().map(std::net::IpAddr::V4) else {
@@ -358,45 +421,54 @@ async fn start_server_guard(state: &HubState) {
     let server_port = state.server_port.clone();
     let mdns = state.mdns.clone();
 
-    let (guard_tx, mut guard_rx) = tokio::sync::oneshot::channel::<()>();
+    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel::<()>();
     *state.server_guard_shutdown.write().await = Some(guard_tx);
 
+    let guard_app = app.clone();
     let guard_task = tokio::spawn(async move {
-        let started_at = Instant::now();
-        loop {
-            tokio::select! {
-                _ = &mut guard_rx => break,
-                _ = tokio::time::sleep(SERVER_GUARD_POLL_INTERVAL) => {}
-            }
+        let outcome = wait_for_stop(
+            initial_ip,
+            publish_guard::MAX_PUBLISH_LIFETIME,
+            publish_guard::GUARD_POLL_INTERVAL,
+            || local_ipv4().map(std::net::IpAddr::V4),
+            guard_rx,
+        )
+        .await;
 
-            if started_at.elapsed() >= MAX_PUBLISH_LIFETIME {
-                tracing::warn!("Stopping active shares: publish lifetime exceeded");
-                shutdown_server_runtime(
-                    mdns.clone(),
-                    active_announcements.clone(),
-                    server_shutdown.clone(),
-                    server_port.clone(),
-                )
-                .await;
-                break;
-            }
+        let publish_guard::GuardOutcome::Stop(reason) = outcome else {
+            return;
+        };
 
-            let current_ip = local_ipv4().map(std::net::IpAddr::V4);
-            if current_ip != Some(initial_ip) {
-                tracing::warn!(
-                    "Stopping active shares: network changed from {:?} to {:?}",
-                    initial_ip,
-                    current_ip
-                );
-                shutdown_server_runtime(
-                    mdns.clone(),
-                    active_announcements.clone(),
-                    server_shutdown.clone(),
-                    server_port.clone(),
-                )
-                .await;
-                break;
+        tracing::warn!(
+            "Stopping active shares: {} (started at {:?})",
+            reason.as_str(),
+            initial_ip
+        );
+
+        let stopped: Vec<_> = active_announcements.write().await.drain().collect();
+        let content_ids: Vec<String> = stopped
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for (_, rec) in stopped {
+            end_announcement_with(&mdns, rec).await;
+        }
+
+        if let Some(tx) = server_shutdown.write().await.take() {
+            let _ = tx.send(());
+        }
+        *server_port.write().await = None;
+
+        let payload = crate::publish_guard::PublishEndedPayload {
+            content_ids,
+            reason: reason.as_str().to_string(),
+        };
+        if let Some(win) = guard_app.get_webview_window("hub") {
+            if let Err(error) = win.emit("publish-ended", &payload) {
+                tracing::error!("failed to emit publish-ended: {error}");
             }
+        } else {
+            let _ = guard_app.emit("publish-ended", &payload);
         }
     });
 
@@ -410,27 +482,6 @@ async fn stop_server_guard(state: &HubState) {
     if let Some(task) = state.server_guard_task.write().await.take() {
         task.abort();
     }
-}
-
-async fn shutdown_server_runtime(
-    mdns: mdns_sd::ServiceDaemon,
-    active_announcements: Arc<
-        tokio::sync::RwLock<std::collections::HashMap<String, crate::state::AnnouncementRecord>>,
-    >,
-    server_shutdown: Arc<tokio::sync::RwLock<Option<tokio::sync::oneshot::Sender<()>>>>,
-    server_port: Arc<tokio::sync::RwLock<Option<u16>>>,
-) {
-    let announcements: Vec<_> = active_announcements.write().await.drain().collect();
-    for (_, rec) in announcements {
-        if let Err(error) = unannounce_content(&mdns, &rec.instance_name) {
-            tracing::warn!("Failed to unannounce during guarded shutdown: {}", error);
-        }
-    }
-
-    if let Some(tx) = server_shutdown.write().await.take() {
-        let _ = tx.send(());
-    }
-    *server_port.write().await = None;
 }
 
 async fn stop_content_server_if_idle(state: &HubState) {
@@ -790,12 +841,10 @@ pub async fn add_binary_content(
 
 #[tauri::command]
 pub async fn remove_content(id: String, state: State<'_, HubState>) -> Result<(), String> {
-    // Unannounce from mDNS if it was published
+    // End the emission explicitly (tombstone + goodbye) if it was published
     let rec = state.active_announcements.write().await.remove(&id);
     if let Some(rec) = rec {
-        unannounce_content(&state.mdns, &rec.instance_name)
-            .map_err(|e| tracing::warn!("Failed to unannounce {}: {}", id, e))
-            .ok();
+        end_announcement(state.inner(), rec).await;
     }
     stop_content_server_if_idle(state.inner()).await;
     let removed = state.local_content.write().await.remove(&id);
@@ -810,9 +859,7 @@ pub async fn remove_content(id: String, state: State<'_, HubState>) -> Result<()
 pub async fn unpublish_content(id: String, state: State<'_, HubState>) -> Result<(), String> {
     let rec = state.active_announcements.write().await.remove(&id);
     if let Some(rec) = rec {
-        unannounce_content(&state.mdns, &rec.instance_name)
-            .map_err(|e| tracing::warn!("Failed to unannounce {}: {}", id, e))
-            .ok();
+        end_announcement(state.inner(), rec).await;
     }
     stop_content_server_if_idle(state.inner()).await;
     Ok(())
@@ -826,10 +873,8 @@ pub async fn unpublish_all(state: State<'_, HubState>) -> Result<(), String> {
         .await
         .drain()
         .collect::<Vec<_>>();
-    for (id, rec) in announcements {
-        unannounce_content(&state.mdns, &rec.instance_name)
-            .map_err(|e| tracing::warn!("Failed to unannounce {}: {}", id, e))
-            .ok();
+    for (_, rec) in announcements {
+        end_announcement(state.inner(), rec).await;
     }
     stop_content_server_if_idle(state.inner()).await;
     Ok(())
@@ -877,7 +922,7 @@ pub async fn publish_content(
         }
     };
 
-    start_server_guard(&state).await;
+    start_server_guard(&state, app.clone()).await;
 
     let content = state.local_content.read().await;
     let item = content.get(&args.content_id).ok_or("Content not found")?;
@@ -902,6 +947,7 @@ pub async fn publish_content(
         send_mode,
         created_at: item.created_at,
         port,
+        gone: false,
     });
 
     // Get local IP for mDNS announcement
@@ -961,7 +1007,7 @@ pub async fn publish_all(
     };
 
     // Start server guard ONCE for the entire batch
-    start_server_guard(&state).await;
+    start_server_guard(&state, app.clone()).await;
 
     let local_ip = local_ipv4().ok_or("Cannot determine local IP")?;
     let content = state.local_content.read().await;
@@ -988,6 +1034,7 @@ pub async fn publish_all(
             send_mode: fenix_hub_core::protocol::SendMode::Broadcast {},
             created_at: item.created_at,
             port,
+            gone: false,
         });
 
         let instance_name = match announce_content(&state.mdns, &announcement, local_ip) {
@@ -1038,6 +1085,11 @@ pub struct DragPayloadDto {
     pub uri_list: Option<String>,
 }
 
+/// Builds what the frontend needs to start a drag with real content.
+///
+/// Pure payload building: no clipboard side effects. It used to write every
+/// hovered card to the system clipboard, so just moving the mouse over the hub
+/// replaced whatever the user had copied.
 #[tauri::command]
 pub async fn prepare_local_drag(
     id: String,
@@ -1045,7 +1097,6 @@ pub async fn prepare_local_drag(
 ) -> Result<DragPayloadDto, String> {
     let content = state.local_content.read().await;
     let item = content.get(&id).ok_or("Content not found")?;
-    write_item_to_clipboard(item).map_err(|e| e.to_string())?;
 
     let payload = match &item.data {
         ContentData::Text(text) => DragPayloadDto {
@@ -1204,6 +1255,16 @@ pub async fn copy_peer_content(
 
     // Fast path: if peer payload is already cached on disk, copy that file path
     // directly to the clipboard (CF_HDROP on Windows) without rebuilding previews.
+    // The cache is only trusted when it holds the full announced payload.
+    if content_type != fenix_hub_core::content::ContentType::Text
+        && received_path.exists()
+        && !cached_copy_is_complete(&received_path, announcement.size_bytes)
+    {
+        tracing::warn!(
+            "Discarding incomplete cached copy of {content_id} before copying it"
+        );
+        let _ = std::fs::remove_file(&received_path);
+    }
     if content_type != fenix_hub_core::content::ContentType::Text && received_path.exists() {
         let path = received_path.clone();
         let clip_type = content_type.clone();
@@ -1539,6 +1600,19 @@ async fn ensure_peer_cached(
 
     let temp_path = peer_received_path(content_id, &announcement);
 
+    // A cache file is only trusted when it is exactly the announced size.
+    // An interrupted copy used to leave a truncated file behind, and the next
+    // "copy" happily put those cut bytes on the clipboard.
+    if temp_path.exists() && !cached_copy_is_complete(&temp_path, announcement.size_bytes) {
+        tracing::warn!(
+            "Dropping incomplete cache for {content_id}: {:?} has {} B, expected {} B",
+            temp_path,
+            std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0),
+            announcement.size_bytes
+        );
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
     if temp_path.exists() {
         tracing::debug!("Cache hit for {content_id}: {:?}", temp_path);
         // For File/Folder type: avoid loading large files into RAM — point at the cached path.
@@ -1573,42 +1647,108 @@ async fn ensure_peer_cached(
         .clone()
         .ok_or("Identity not configured")?;
 
-    // For File/Folder content type: stream directly to disk — don't buffer in RAM.
-    let pulled = if matches!(
+    // Pull into a temporary file and only promote it when the whole payload
+    // arrived. Transient Wi-Fi drops are retried once; a second failure is
+    // reported as an explicit error instead of a truncated clipboard entry.
+    let mut last_error = String::new();
+    for attempt in 1..=PEER_PULL_ATTEMPTS {
+        match pull_peer_payload_to_cache(content_id, &announcement, peer_ip, &identity, &temp_path)
+            .await
+        {
+            Ok(pulled) => {
+                prune_received_cache_fifo(RECEIVED_CACHE_MAX_FILES);
+                return Ok((announcement, peer_ip, pulled));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Pull attempt {attempt}/{PEER_PULL_ATTEMPTS} for {content_id} failed: {error}"
+                );
+                last_error = error;
+                let _ = std::fs::remove_file(peer_cache_part_path(&temp_path));
+                if attempt < PEER_PULL_ATTEMPTS {
+                    tokio::time::sleep(PEER_PULL_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "{PEER_INCOMPLETE_TRANSFER_PREFIX} {content_id}: {last_error}"
+    ))
+}
+
+/// Downloads one peer payload into `temp_path`, atomically.
+///
+/// The bytes go to `<file>.part` first and are renamed only after the size
+/// matches the announcement, so a card can never be marked as cached with half
+/// a file.
+async fn pull_peer_payload_to_cache(
+    content_id: &str,
+    announcement: &Announcement,
+    peer_ip: std::net::IpAddr,
+    identity: &GroupIdentity,
+    temp_path: &std::path::Path,
+) -> Result<fenix_hub_core::client::PulledContent, String> {
+    let part_path = peer_cache_part_path(temp_path);
+    let is_streamed = matches!(
         announcement.content_type,
         fenix_hub_core::content::ContentType::File | fenix_hub_core::content::ContentType::Folder
-    ) {
+    );
+    let _ = std::fs::remove_file(&part_path);
+
+    let pulled = if is_streamed {
+        // Stream directly to disk — large files never go through RAM.
         fenix_hub_core::client::pull_content_to_file(
             peer_ip,
             announcement.port,
             content_id,
-            &identity,
-            &temp_path,
+            identity,
+            &part_path,
         )
         .await
         .map_err(|e| e.to_string())?;
-        prune_received_cache_fifo(RECEIVED_CACHE_MAX_FILES);
         fenix_hub_core::client::PulledContent {
             bytes: vec![],
-            file_path: Some(temp_path.clone()),
+            file_path: Some(part_path.clone()),
             file_name: announcement.file_name.clone(),
             mime_type: announcement.mime_type.clone(),
         }
     } else {
         // Text and Image: load in memory (needed for clipboard / preview generation).
-        let p =
-            fenix_hub_core::client::pull_content(peer_ip, announcement.port, content_id, &identity)
+        let pulled =
+            fenix_hub_core::client::pull_content(peer_ip, announcement.port, content_id, identity)
                 .await
                 .map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::write(&temp_path, &p.bytes) {
-            tracing::warn!("Failed to cache {content_id} to {:?}: {e}", temp_path);
-        } else {
-            tracing::debug!("Cached {content_id} → {:?}", temp_path);
-            prune_received_cache_fifo(RECEIVED_CACHE_MAX_FILES);
-        }
-        p
+        std::fs::write(&part_path, &pulled.bytes).map_err(|e| e.to_string())?;
+        pulled
     };
-    Ok((announcement, peer_ip, pulled))
+
+    if !cached_copy_is_complete(&part_path, announcement.size_bytes) {
+        let got = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "incomplete payload: {got} of {} bytes received",
+            announcement.size_bytes
+        ));
+    }
+
+    std::fs::rename(&part_path, temp_path).map_err(|e| e.to_string())?;
+    tracing::debug!("Cached {content_id} → {:?}", temp_path);
+    Ok(pulled)
+}
+
+/// True when `path` holds exactly the payload the sender announced.
+fn cached_copy_is_complete(path: &std::path::Path, expected_size: u64) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file() && metadata.len() == expected_size,
+        Err(_) => false,
+    }
+}
+
+fn peer_cache_part_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut parts = path.as_os_str().to_owned();
+    parts.push(".part");
+    std::path::PathBuf::from(parts)
 }
 
 fn build_peer_item(
@@ -2006,9 +2146,7 @@ async fn evict_fifo(state: &State<'_, HubState>) {
             for id in &evicted {
                 let rec = state.active_announcements.write().await.remove(id);
                 if let Some(rec) = rec {
-                    unannounce_content(&state.mdns, &rec.instance_name)
-                        .map_err(|e| tracing::warn!("Failed to unannounce evicted {}: {}", id, e))
-                        .ok();
+                    end_announcement(state.inner(), rec).await;
                 }
             }
             stop_content_server_if_idle(state.inner()).await;
@@ -3253,6 +3391,7 @@ mod tests {
             send_mode: SendMode::Broadcast {},
             created_at: 1,
             port: 8765,
+            gone: false,
         };
 
         let compacted = compact_announcement_for_mdns(announcement);
@@ -3272,6 +3411,27 @@ mod tests {
     fn rejects_png_bytes_read_as_text() {
         let lossy_png = "\u{fffd}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0\u{fffd}".to_string();
         assert!(clipboard_text_if_valid(lossy_png).is_none());
+    }
+
+    #[test]
+    fn cached_copy_must_match_the_announced_size() {
+        let dir = std::env::temp_dir().join(format!("fenixhub-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let complete = dir.join("complete.bin");
+        let truncated = dir.join("truncated.bin");
+        std::fs::write(&complete, b"0123456789").expect("write");
+        std::fs::write(&truncated, b"01234").expect("write");
+
+        assert!(cached_copy_is_complete(&complete, 10));
+        assert!(!cached_copy_is_complete(&truncated, 10));
+        assert!(!cached_copy_is_complete(&dir.join("missing.bin"), 10));
+
+        assert_eq!(
+            peer_cache_part_path(std::path::Path::new("/tmp/a.bin")),
+            std::path::PathBuf::from("/tmp/a.bin.part")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

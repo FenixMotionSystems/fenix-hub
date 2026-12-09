@@ -4,6 +4,7 @@ mod discovery;
 mod drop_target;
 mod network;
 mod persist;
+mod publish_guard;
 mod state;
 mod temp_store;
 mod windowing;
@@ -154,8 +155,11 @@ pub fn run() {
                     tracing::info!("Identity loaded from disk, discovery started");
 
                     // Re-announce all shared content every 15 s so late-joining peers
-                    // discover it. mDNS-SD does not respond to PTR queries for services
-                    // that have been registered for a long time.
+                    // discover it. The record is registered again, NOT unregistered
+                    // first: the old unregister/register cycle fired a mDNS goodbye
+                    // every 15 s, which made every card on every peer blink
+                    // (reported 2026-12-09: "una tarjeta desaparece medio segundo y
+                    // vuelve").
                     let reannounce_map = state.active_announcements.clone();
                     let reannounce_mdns = mdns.clone();
                     tauri::async_runtime::spawn(async move {
@@ -174,13 +178,6 @@ pub fn run() {
                                 records.len()
                             );
                             for rec in &records {
-                                fenix_hub_daemon::mdns::unannounce_content(
-                                    &reannounce_mdns,
-                                    &rec.instance_name,
-                                )
-                                .ok();
-                            }
-                            for rec in &records {
                                 // Only re-announce if still active (remove_content may have
                                 // taken it out between our snapshot and here).
                                 if !reannounce_map
@@ -191,11 +188,13 @@ pub fn run() {
                                     continue;
                                 }
                                 if let std::net::IpAddr::V4(ipv4) = rec.local_ip {
-                                    if let Err(e) = fenix_hub_daemon::mdns::announce_content(
-                                        &reannounce_mdns,
-                                        &rec.announcement,
-                                        ipv4,
-                                    ) {
+                                    if let Err(e) =
+                                        fenix_hub_daemon::mdns::refresh_announcement(
+                                            &reannounce_mdns,
+                                            &rec.announcement,
+                                            ipv4,
+                                        )
+                                    {
                                         tracing::warn!(
                                             "mDNS re-announce failed for {}: {e}",
                                             rec.announcement.content_id

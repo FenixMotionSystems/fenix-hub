@@ -90,6 +90,20 @@ pub struct Announcement {
 
     /// Port where the ephemeral HTTP server is listening.
     pub port: u16,
+
+    /// Explicit end-of-emission marker.
+    ///
+    /// When the emitter stops sharing (user action, 5-minute safety limit or
+    /// network change) it publishes a short-lived tombstone announcement with
+    /// this flag set and the same `content_id`. Receivers then drop the card
+    /// immediately instead of waiting for the mDNS cache to expire. Absent in
+    /// older peers, hence `serde(default)`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gone: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Messages exchanged over HTTP between hub instances (direct-send notifications).
@@ -141,6 +155,25 @@ pub const MDNS_SERVICE_TYPE: &str = "_fenixhub._tcp.local.";
 /// mDNS service type for device presence beacons (no content).
 /// Announced from daemon start so peers appear in the UI before sharing anything.
 pub const MDNS_PRESENCE_TYPE: &str = "_fenixhub-presence._tcp.local.";
+
+/// Instance-name prefix for content announcements (`fenixhub-<content_id>`).
+pub const CONTENT_INSTANCE_PREFIX: &str = "fenixhub-";
+
+/// Instance-name prefix for end-of-emission tombstones.
+/// A tombstone is a short-lived `_fenixhub._tcp` record whose payload is the
+/// original announcement with `gone = true` (`fenixhub-gone-<content_id>`).
+pub const GONE_INSTANCE_PREFIX: &str = "fenixhub-gone-";
+
+/// Extracts the content id from a service instance name, for both live
+/// announcements and end-of-emission tombstones.
+pub fn content_id_from_instance(instance: &str) -> Option<(&str, bool)> {
+    if let Some(id) = instance.strip_prefix(GONE_INSTANCE_PREFIX) {
+        return Some((id, true));
+    }
+    instance
+        .strip_prefix(CONTENT_INSTANCE_PREFIX)
+        .map(|id| (id, false))
+}
 
 /// Builds the canonical signed payload used by request authentication.
 pub fn canonical_auth_message(
@@ -202,5 +235,62 @@ mod tests {
             "5bce910b31e95e17a0e8fd3373510f562f30d9021ebc5007849edb1487992a37",
             signature
         );
+    }
+
+    fn sample_announcement() -> Announcement {
+        Announcement {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: "0123456789abcdef0123456789abcdef".to_string(),
+            content_id: "content-1".to_string(),
+            device_name: "Pixel".to_string(),
+            preview: "hola".to_string(),
+            content_type: ContentType::Text,
+            size_bytes: 4,
+            file_name: None,
+            mime_type: Some("text/plain".to_string()),
+            send_mode: SendMode::Broadcast {},
+            created_at: 1_735_689_600_000,
+            port: 7473,
+            gone: false,
+        }
+    }
+
+    #[test]
+    fn live_announcement_omits_gone_flag() {
+        let json = serde_json::to_string(&sample_announcement()).expect("serialisable");
+        assert!(!json.contains("gone"), "live payload must stay byte-compatible: {json}");
+    }
+
+    #[test]
+    fn tombstone_round_trips_with_gone_flag() {
+        let mut tombstone = sample_announcement();
+        tombstone.gone = true;
+        let json = serde_json::to_string(&tombstone).expect("serialisable");
+        assert!(json.contains("\"gone\":true"), "tombstone must carry gone=true: {json}");
+        let decoded: Announcement = serde_json::from_str(&json).expect("deserialisable");
+        assert!(decoded.gone);
+        assert_eq!(decoded.content_id, tombstone.content_id);
+    }
+
+    #[test]
+    fn legacy_payload_without_gone_decodes_as_live() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&sample_announcement()).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("gone");
+        let decoded: Announcement = serde_json::from_value(value).expect("deserialisable");
+        assert!(!decoded.gone);
+    }
+
+    #[test]
+    fn instance_names_map_to_content_ids() {
+        assert_eq!(
+            content_id_from_instance("fenixhub-abc"),
+            Some(("abc", false))
+        );
+        assert_eq!(
+            content_id_from_instance("fenixhub-gone-abc"),
+            Some(("abc", true))
+        );
+        assert_eq!(content_id_from_instance("otro-servicio"), None);
     }
 }

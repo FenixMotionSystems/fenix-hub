@@ -22,10 +22,16 @@ pub enum DaemonEvent {
         announcement: Announcement,
         peer_ip: std::net::IpAddr,
     },
-    /// A peer's content disappeared (they closed their hub)
+    /// A peer's content disappeared (they closed their hub).
+    ///
+    /// `explicit` is true when the emitter announced the end itself (tombstone
+    /// with `gone = true`), which lets the receiver drop the card immediately.
+    /// Implicit removals (mDNS goodbye / cache expiry) are debounced by the
+    /// receiver so a lost heartbeat does not make the card blink.
     PeerContentGone {
         content_id: String,
         device_name: String,
+        explicit: bool,
     },
     /// A new device in our group came online
     PeerOnline { device_name: String },

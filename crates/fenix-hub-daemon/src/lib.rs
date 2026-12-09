@@ -1,5 +1,6 @@
 pub mod daemon;
 pub mod mdns;
+pub mod peer_tracker;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

@@ -3,8 +3,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use anyhow::{anyhow, Result};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 
-use fenix_hub_daemon::mdns::unannounce_content;
-
 use crate::state::HubState;
 
 const HUB_WINDOW_LABEL: &str = "hub";
@@ -306,7 +304,9 @@ async fn close_hub_ui_state(state: &HubState) -> Result<()> {
         .drain()
         .collect::<Vec<_>>();
     for (_, rec) in announcements {
-        unannounce_content(&state.mdns, &rec.instance_name).ok();
+        // Explicit end of emission: peers drop the cards at once instead of
+        // waiting for their mDNS cache to expire.
+        crate::commands::end_announcement(state, rec).await;
     }
 
     if let Some(tx) = state.server_shutdown.write().await.take() {
