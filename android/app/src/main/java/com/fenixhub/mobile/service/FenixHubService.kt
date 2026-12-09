@@ -362,8 +362,13 @@ class FenixHubService : Service() {
         if (syncJob?.isActive != true) {
             syncJob = serviceScope.launch {
                 repository.localContent.collectLatest { items ->
-                    val port = httpServer.activePort ?: return@collectLatest
-                    nsdController.syncPublishedContent(items.filter { it.isPublished }, port)
+                    val published = items.filter { it.isPublished }
+                    if (published.isEmpty()) return@collectLatest
+                    // The 5-minute guard stops the HTTP server. Publishing again
+                    // must start it again: otherwise the app would announce
+                    // content it cannot serve (card says "Publicado", pull fails).
+                    val port = httpServer.startIfNeeded()
+                    nsdController.syncPublishedContent(published, port)
                 }
             }
         }
@@ -579,7 +584,7 @@ class FenixHubService : Service() {
         private const val LEGACY_CHANNEL_ID = "fenixhub-service"
         private const val CHANNEL_ID = "fenixhub-service-quiet"
         private const val NOTIFICATION_ID = 3106
-        private const val MAX_PUBLISH_LIFETIME_MS = 10 * 60 * 1000L
+        private const val MAX_PUBLISH_LIFETIME_MS = 5 * 60 * 1000L
         private const val PUBLISH_GUARD_POLL_MS = 5_000L
 
         fun start(context: Context, action: String? = null) {

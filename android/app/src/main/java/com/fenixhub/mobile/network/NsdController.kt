@@ -72,7 +72,7 @@ class NsdController(
 
         val desiredIds = items.map { it.contentId }.toSet()
         val obsoleteIds = registrations.keys.filterNot(desiredIds::contains)
-        obsoleteIds.forEach(::unregisterInternal)
+        obsoleteIds.forEach { unregisterInternal(it) }
         if (obsoleteIds.isNotEmpty()) Log.d(TAG, "syncPublishedContent: removed ${obsoleteIds.size} obsolete registrations")
 
         items.forEach { item ->
@@ -83,7 +83,7 @@ class NsdController(
                 return@forEach
             }
             Log.d(TAG, "syncPublishedContent: registering ${item.contentId.take(8)} payloadSize=${payload.toByteArray().size}")
-            unregisterInternal(item.contentId)
+            unregisterInternal(item.contentId, announceEnd = false)
             register(item.contentId, payload, port)
         }
     }
@@ -99,6 +99,8 @@ class NsdController(
             registrations.remove(contentId)
             register(contentId, handle.payload, port)
         }
+        // No tombstone here: the item is still being shared, only the mDNS
+        // announcement is refreshed.
     }
 
     fun stop() {
@@ -108,7 +110,7 @@ class NsdController(
         stopDiscoveryInternal()
         resolveQueue.clear()
         resolveInProgress = false
-        registrations.keys.toList().forEach(::unregisterInternal)
+        registrations.keys.toList().forEach { unregisterInternal(it) }
         peerLastSeenAt.clear()
         repository.clearPeers()
     }
@@ -147,6 +149,7 @@ class NsdController(
                     "Service found candidate: ${serviceInfo.serviceName} type='${serviceInfo.serviceType}'",
                 )
                 if (!isExpectedServiceType(serviceInfo.serviceType)) return
+                if (contentIdFromServiceName(serviceInfo.serviceName) == null) return
                 if (registrations.values.any { it.serviceName == serviceInfo.serviceName }) return
                 Log.d(TAG, "Service found: ${serviceInfo.serviceName} type='${serviceInfo.serviceType}'")
                 mainHandler.post { enqueueResolve(serviceInfo) }
@@ -168,7 +171,7 @@ class NsdController(
     private fun register(contentId: String, payload: String, port: Int) {
         val serviceInfo = runCatching {
             NsdServiceInfo().apply {
-                serviceName = "fenixhub-$contentId"
+                serviceName = "$CONTENT_PREFIX$contentId"
                 serviceType = SERVICE_TYPE
                 setPort(port)
                 TxtRecordCodec.encode(payload).forEach { (key, value) ->
@@ -209,13 +212,57 @@ class NsdController(
         discoveryListener = null
     }
 
-    private fun unregisterInternal(contentId: String) {
+    /**
+     * Removes a registration. `announceEnd` publishes the end-of-emission
+     * tombstone; it is disabled for re-registration (payload change, periodic
+     * re-announce) because the content is not really going away.
+     */
+    private fun unregisterInternal(contentId: String, announceEnd: Boolean = true) {
         val handle = registrations.remove(contentId) ?: return
+        if (announceEnd) announceGone(handle)
         runCatching { nsdManager.unregisterService(handle.listener) }
     }
 
+    /**
+     * Publishes the explicit end of an emission as a short-lived tombstone
+     * (`fenixhub-gone-<contentId>` with `gone = true`). Peers on desktop and
+     * Android drop the card as soon as they resolve it; waiting for the mDNS
+     * cache would keep it on screen for up to two minutes.
+     */
+    private fun announceGone(handle: RegistrationHandle) {
+        val announcement = runCatching {
+            AnnouncementCodec.decode(handle.payload)
+        }.getOrNull() ?: return
+        val tombstone = announcement.copy(gone = true)
+        val serviceInfo = runCatching {
+            NsdServiceInfo().apply {
+                serviceName = "$GONE_PREFIX${tombstone.contentId}"
+                serviceType = SERVICE_TYPE
+                setPort(handle.port)
+                TxtRecordCodec.encode(AnnouncementCodec.encode(tombstone)).forEach { (key, value) ->
+                    setAttribute(key, value)
+                }
+            }
+        }.getOrNull() ?: return
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+        }
+        runCatching { nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener) }
+        mainHandler.postDelayed(
+            { runCatching { nsdManager.unregisterService(listener) } },
+            GONE_TOMBSTONE_LIFETIME_MS,
+        )
+    }
+
     private fun contentIdFromServiceName(serviceName: String): String? {
-        return serviceName.removePrefix("fenixhub-").takeIf { it.isNotBlank() }
+        return serviceName
+            .removePrefix(GONE_PREFIX)
+            .removePrefix(CONTENT_PREFIX)
+            .takeIf { it.isNotBlank() && it != "presence" }
     }
 
     private fun isExpectedServiceType(rawType: String?): Boolean {
@@ -398,6 +445,17 @@ class NsdController(
                         "[configured=$condConfigured groupMatch=$condGroupId notIgnored=$condNotIgnored " +
                         "notOwn=$condNotOwnContent directOk=$condDirectTarget]")
 
+                    if (announcement.gone) {
+                        // Explicit end of emission: drop the card now.
+                        Log.i(TAG, "Peer ended emission: ${announcement.contentId.take(8)}")
+                        mainHandler.post {
+                            peerLastSeenAt.remove(announcement.contentId)
+                            repository.removePeer(announcement.contentId)
+                        }
+                        mainHandler.post { drainResolveQueue() }
+                        return
+                    }
+
                     mainHandler.post {
                         if (visibleToCurrentDevice && host != null) {
                             peerLastSeenAt[announcement.contentId] = SystemClock.elapsedRealtime()
@@ -428,6 +486,9 @@ class NsdController(
         const val TAG = "FenixHubNsd"
         const val SERVICE_TYPE = "_fenixhub._tcp."
         const val PROTOCOL_VERSION = 3
+        const val CONTENT_PREFIX = "fenixhub-"
+        const val GONE_PREFIX = "fenixhub-gone-"
+        const val GONE_TOMBSTONE_LIFETIME_MS = 3_000L
         const val DISCOVERY_REFRESH_MS = 15_000L
         const val DISCOVERY_RETRY_MS = 3_000L
         const val PEER_EXPIRY_MS = 20_000L

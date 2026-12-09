@@ -20,6 +20,7 @@ object AnnouncementCodec {
             .put("send_mode", sendModeJson(announcement.sendMode))
             .put("created_at", announcement.createdAt)
             .put("port", announcement.port)
+            .apply { if (announcement.gone) put("gone", true) }
             .toString()
     }
 
@@ -42,6 +43,7 @@ object AnnouncementCodec {
                 sendMode = decodeSendMode(root.getJSONObject("send_mode")),
                 createdAt = root.getLong("created_at"),
                 port = root.getInt("port"),
+                gone = root.optBoolean("gone", false),
             )
         }.getOrNull()
     }

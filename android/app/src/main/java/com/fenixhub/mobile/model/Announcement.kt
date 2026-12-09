@@ -13,4 +13,10 @@ data class Announcement(
     val sendMode: SendMode,
     val createdAt: Long,
     val port: Int,
+    /**
+     * Explicit end-of-emission marker. The emitter publishes a short-lived
+     * tombstone (`fenixhub-gone-<contentId>`) with this flag set so receivers
+     * drop the card at once instead of waiting for the mDNS cache to expire.
+     */
+    val gone: Boolean = false,
 )
