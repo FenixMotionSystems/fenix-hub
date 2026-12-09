@@ -36,10 +36,19 @@ class NsdController(
     // Last port used for registration — needed to re-announce on refresh cycles.
     @Volatile private var currentPort: Int = 0
 
-    // Android 12+ only allows one resolveService() at a time.
-    // Queue pending resolves and drain one-by-one after each completes.
-    private var resolveInProgress = false
-    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    // Android 12+ only allows one resolveService() at a time, and some OEMs
+    // (Huawei EMUI) never invoke any ResolveListener callback, so the queue
+    // owns the serialisation and the per-attempt watchdog.
+    private val resolveQueue = ServiceResolveQueue<NsdServiceInfo>(
+        serviceNameOf = { it.serviceName },
+        timeoutMs = RESOLVE_TIMEOUT_MS,
+        startResolve = ::startResolve,
+        scheduleTimeout = { delayMs, timeout -> mainHandler.postDelayed(timeout, delayMs) },
+        cancelTimeout = { timeout -> mainHandler.removeCallbacks(timeout) },
+        onTimeout = { serviceInfo ->
+            Log.w(TAG, "Resolve timeout for ${serviceInfo.serviceName} after ${RESOLVE_TIMEOUT_MS}ms — skipping")
+        },
+    )
     private val refreshRunnable = Runnable {
         if (!discoveryEnabled) return@Runnable
         pruneExpiredPeers()
@@ -109,7 +118,6 @@ class NsdController(
         mainHandler.removeCallbacks(refreshRunnable)
         stopDiscoveryInternal()
         resolveQueue.clear()
-        resolveInProgress = false
         registrations.keys.toList().forEach { unregisterInternal(it) }
         peerLastSeenAt.clear()
         repository.clearPeers()
@@ -404,23 +412,29 @@ class NsdController(
 
     // Must be called on mainHandler thread.
     private fun enqueueResolve(serviceInfo: NsdServiceInfo) {
-        resolveQueue.addLast(serviceInfo)
-        if (!resolveInProgress) drainResolveQueue()
+        if (!resolveQueue.enqueue(serviceInfo)) {
+            // A flapping service emits a new FOUND every second: never queue
+            // the same service twice, it is already waiting or in flight.
+            Log.d(TAG, "Resolve already pending for ${serviceInfo.serviceName}, skipping duplicate")
+        }
     }
 
-    private fun drainResolveQueue() {
-        val serviceInfo = resolveQueue.removeFirstOrNull() ?: run {
-            resolveInProgress = false
-            return
-        }
-        resolveInProgress = true
-        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+    private fun startResolve(serviceInfo: NsdServiceInfo, attempt: ResolveAttempt) {
+        val listener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                if (!attempt.isCurrent) {
+                    Log.d(TAG, "Ignoring late resolve failure for ${serviceInfo.serviceName}")
+                    return
+                }
                 Log.d(TAG, "Resolve failed for ${serviceInfo.serviceName}: $errorCode")
-                mainHandler.post { drainResolveQueue() }
+                mainHandler.post { attempt.finish() }
             }
 
             override fun onServiceResolved(resolvedServiceInfo: NsdServiceInfo) {
+                if (!attempt.isCurrent) {
+                    Log.d(TAG, "Ignoring late resolve for ${resolvedServiceInfo.serviceName}")
+                    return
+                }
                 val raw = TxtRecordCodec.decode(resolvedServiceInfo.attributes)
                 val announcement = raw?.let { AnnouncementCodec.decode(it) }
                 if (announcement != null) {
@@ -449,35 +463,53 @@ class NsdController(
                         // Explicit end of emission: drop the card now.
                         Log.i(TAG, "Peer ended emission: ${announcement.contentId.take(8)}")
                         mainHandler.post {
-                            peerLastSeenAt.remove(announcement.contentId)
-                            repository.removePeer(announcement.contentId)
+                            if (attempt.isCurrent) {
+                                peerLastSeenAt.remove(announcement.contentId)
+                                repository.removePeer(announcement.contentId)
+                            }
+                            attempt.finish()
                         }
-                        mainHandler.post { drainResolveQueue() }
                         return
                     }
 
                     mainHandler.post {
-                        if (visibleToCurrentDevice && host != null) {
-                            peerLastSeenAt[announcement.contentId] = SystemClock.elapsedRealtime()
-                            repository.upsertPeer(PeerContent(
-                                peerIp = host,
-                                port = resolvedServiceInfo.port,
-                                announcement = announcement,
-                            ))
-                            Log.i(TAG, "Peer upserted: ${announcement.deviceName} at $host:${resolvedServiceInfo.port} contentId=${announcement.contentId.take(8)}")
-                        } else {
-                            // Resolve succeeded but this item is no longer visible for this device.
-                            // Remove stale UI entries immediately instead of waiting for expiry.
-                            peerLastSeenAt.remove(announcement.contentId)
-                            repository.removePeer(announcement.contentId)
+                        if (attempt.isCurrent) {
+                            if (visibleToCurrentDevice && host != null) {
+                                peerLastSeenAt[announcement.contentId] = SystemClock.elapsedRealtime()
+                                repository.upsertPeer(PeerContent(
+                                    peerIp = host,
+                                    port = resolvedServiceInfo.port,
+                                    announcement = announcement,
+                                ))
+                                Log.i(TAG, "Peer upserted: ${announcement.deviceName} at $host:${resolvedServiceInfo.port} contentId=${announcement.contentId.take(8)}")
+                            } else {
+                                // Resolve succeeded but this item is no longer visible for this device.
+                                // Remove stale UI entries immediately instead of waiting for expiry.
+                                peerLastSeenAt.remove(announcement.contentId)
+                                repository.removePeer(announcement.contentId)
+                            }
                         }
+                        attempt.finish()
                     }
                 } else {
                     Log.w(TAG, "Resolved ${resolvedServiceInfo.serviceName} but announcement decode failed (raw=${raw != null})")
+                    mainHandler.post { attempt.finish() }
                 }
-                mainHandler.post { drainResolveQueue() }
             }
-        })
+        }
+
+        try {
+            nsdManager.resolveService(serviceInfo, listener)
+        } catch (error: Exception) {
+            // e.g. "listener already in use": drop this attempt and keep
+            // draining instead of stalling the queue.
+            Log.w(
+                TAG,
+                "resolveService threw for ${serviceInfo.serviceName}: " +
+                    "${error.javaClass.simpleName}: ${error.message}",
+            )
+            attempt.finish()
+        }
     }
 
     private fun String.encodedSize(): Int = toByteArray(Charsets.UTF_8).size
@@ -491,6 +523,7 @@ class NsdController(
         const val GONE_TOMBSTONE_LIFETIME_MS = 3_000L
         const val DISCOVERY_REFRESH_MS = 15_000L
         const val DISCOVERY_RETRY_MS = 3_000L
+        const val RESOLVE_TIMEOUT_MS = 4_000L
         const val PEER_EXPIRY_MS = 20_000L
         const val MAX_ANNOUNCEMENT_BYTES = 1_000
         const val MAX_ANNOUNCEMENT_FILE_NAME_CHARS = 80
