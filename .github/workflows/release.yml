@@ -25,7 +25,7 @@ jobs:
         if: matrix.platform == 'windows-latest'
         uses: actions/checkout@v4
         with:
-          repository: Javiju555/instalador
+          repository: FenixMotionSystems/instalador
           token: ${{ secrets.INSTALLER_REPO_TOKEN }}
           path: instalador
           persist-credentials: false
