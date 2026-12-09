@@ -363,7 +363,14 @@ class FenixHubService : Service() {
             syncJob = serviceScope.launch {
                 repository.localContent.collectLatest { items ->
                     val published = items.filter { it.isPublished }
-                    if (published.isEmpty()) return@collectLatest
+                    if (published.isEmpty()) {
+                        // Nothing is shared any more (last item stopped, or the
+                        // 5-minute guard ran): withdraw the NSD records so the
+                        // desktop drops the card. The tombstone carries the port
+                        // of the registration itself, so a stopped server is fine.
+                        nsdController.syncPublishedContent(emptyList(), httpServer.activePort ?: 0)
+                        return@collectLatest
+                    }
                     // The 5-minute guard stops the HTTP server. Publishing again
                     // must start it again: otherwise the app would announce
                     // content it cannot serve (card says "Publicado", pull fails).
