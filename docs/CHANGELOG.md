@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2 — history survives a restart (2026-12-10)
+
+### Desktop (Windows + Linux + macOS)
+- Fixed the hub coming back empty after closing the app: images and files were saved under one id and their metadata under another, so they were skipped on startup. Items saved by older versions are recovered.
+- Deleting an item, or pushing it out of the 25-item history, now also deletes its file from disk. Files left behind by older versions go away the next time you add something.
+- Folders keep being folders after a restart.
+- Files pulled from another device no longer fail on the first download, and stay in the history when the received cache is cleaned.
+
+### Android
+- Service discovery resolves without blocking or duplicating, and the announcement is withdrawn when you stop publishing.
+
 ## 0.3.10 — desktop unpublish cleanup + Apple release notes (2026-07-10)
 
 ### Desktop (Windows + Linux + macOS)

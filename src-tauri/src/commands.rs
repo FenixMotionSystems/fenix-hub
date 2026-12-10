@@ -1696,7 +1696,7 @@ async fn pull_peer_payload_to_cache(
     );
     let _ = std::fs::remove_file(&part_path);
 
-    let pulled = if is_streamed {
+    let mut pulled = if is_streamed {
         // Stream directly to disk — large files never go through RAM.
         fenix_hub_core::client::pull_content_to_file(
             peer_ip,
@@ -1733,6 +1733,9 @@ async fn pull_peer_payload_to_cache(
     }
 
     std::fs::rename(&part_path, temp_path).map_err(|e| e.to_string())?;
+    if is_streamed {
+        pulled.file_path = Some(temp_path.to_path_buf());
+    }
     tracing::debug!("Cached {content_id} → {:?}", temp_path);
     Ok(pulled)
 }
@@ -1783,14 +1786,20 @@ fn build_peer_item(
                     .file_name
                     .or_else(|| announcement.file_name.clone())
                     .unwrap_or_else(|| "archivo".to_string());
-                ContentItem::from_temp_file(
+                // The received cache is pruned on its own: the history keeps its copy.
+                let id = uuid::Uuid::new_v4().to_string();
+                let path = temp_store::import_item_file(&id, &final_name, &path)
+                    .map_err(|e| e.to_string())?;
+                let mut item = ContentItem::from_temp_file(
                     path,
                     ct,
                     Some(final_name),
                     pulled.mime_type.or_else(|| announcement.mime_type.clone()),
                     Some(announcement.preview.clone()),
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+                item.id = id;
+                Ok(item)
             } else {
                 create_temp_binary_item(
                     pulled.bytes,
@@ -2099,7 +2108,12 @@ fn create_temp_binary_item(
         default_file_name(content_type.clone(), mime_type.as_deref(), temp_id.as_str());
     let final_name = file_name.unwrap_or(default_name);
     let path = temp_store::write_item_bytes(&temp_id, &final_name, &bytes)?;
-    ContentItem::from_temp_file(path, content_type, Some(final_name), mime_type, preview)
+    let mut item =
+        ContentItem::from_temp_file(path, content_type, Some(final_name), mime_type, preview)?;
+    // Same id as the folder with the bytes: meta.json goes there too, which is
+    // what lets the item come back after a restart and be deleted whole.
+    item.id = temp_id;
+    Ok(item)
 }
 
 fn default_file_name(
