@@ -21,15 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: checkout Fenix Installer
-        if: matrix.platform == 'windows-latest'
-        uses: actions/checkout@v4
-        with:
-          repository: FenixMotionSystems/instalador
-          token: ${{ secrets.INSTALLER_REPO_TOKEN }}
-          path: instalador
-          persist-credentials: false
-
       - name: setup node & bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -79,53 +70,25 @@ jobs:
           includeRelease: true
           includeUpdaterJson: false
 
-      - name: build custom Windows installer
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        env:
-          INSTALLER_REPO_TOKEN: ${{ secrets.INSTALLER_REPO_TOKEN }}
-          GH_TOKEN: ${{ secrets.INSTALLER_REPO_TOKEN }}
-        run: |
-          powershell -ExecutionPolicy Bypass -File ./instalador/scripts/build-project-installer.ps1 `
-            -StageDir packaging/stage `
-            -Publisher "Javiju"
-
-      - name: upload custom Windows installer
+      - name: build Windows installer (Inno Setup)
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = "${{ github.ref_name }}"
           $version = $tag -replace '^v', ''
-          $notes = @"
-          Fenix Hub $tag
-
-          Esta versión incluye correcciones y mejoras internas en desktop y móvil.
-
-          Notas de plataforma:
-          - Windows, Linux y Android son las rutas principales de uso diario.
-          - macOS se publica como build experimental y sin firma/notarización por ahora.
-          - iOS sigue como integración experimental para pruebas con Xcode; no hay distribución oficial ni firma Apple Developer por ahora.
-          "@
-
-          gh release view $tag
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Fenix Hub $tag" --notes $notes
-            if ($LASTEXITCODE -ne 0) {
-              gh release view $tag
-              if ($LASTEXITCODE -ne 0) {
-                throw "Could not create or find GitHub release $tag"
-              }
-            }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if (-not (Test-Path $iscc)) { throw "Inno Setup is not available" }
           }
+          $exe = (Resolve-Path target/release/fenix-hub.exe).Path
+          & $iscc /Qp "/DVersion=$version" "/DExe=$exe" packaging\windows\fenixhub.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
-          # Delete the tauri-action uploaded setup.exe (different casing) before
-          # uploading the custom installer's version.
-          $oldAsset = "FenixHub_${version}_x64-setup.exe"
-          gh release delete-asset $tag $oldAsset --yes 2>$null
-
-          $installer = Get-ChildItem target/release/bundle/*-Setup.exe | Select-Object -First 1
-          if ($installer) {
-            gh release upload $tag $installer.FullName --clobber
-          }
+          # The one from tauri-action only differs in casing: keep a single setup.
+          gh release delete-asset $tag "FenixHub_${version}_x64-setup.exe" --yes
+          gh release upload $tag "packaging/release-output/FenixHub_${version}_x64-Setup.exe" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Upload failed" }

@@ -6,6 +6,8 @@
 - Fixed the hub coming back empty after closing the app: images and files were saved under one id and their metadata under another, so they were skipped on startup. Items saved by older versions are recovered.
 - Deleting an item, or pushing it out of the 25-item history, now also deletes its file from disk. Files left behind by older versions go away the next time you add something.
 - Folders keep being folders after a restart.
+- Images dragged from the file manager show their thumbnail, like pasted ones.
+- Security: `zip` updated to 9.x, and extracting a received folder can no longer write outside the chosen one.
 - Files pulled from another device no longer fail on the first download, and stay in the history when the received cache is cleaned.
 
 ### Android

@@ -2607,7 +2607,18 @@ async fn add_file_by_path_inner(
     }
 
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let item = create_temp_binary_item(bytes, content_type, Some(file_name), mime_type, None)
+    // The same thumbnail a pasted image gets. Without one the card shows the name.
+    let (bytes, preview) = if is_image {
+        tokio::task::spawn_blocking(move || {
+            let preview = image_preview_data_url(&bytes, 96, 72);
+            (bytes, preview)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        (bytes, None)
+    };
+    let item = create_temp_binary_item(bytes, content_type, Some(file_name), mime_type, preview)
         .map_err(|e| e.to_string())?;
     temp_store::write_item_meta(&item, "bytes").ok();
     let dto = ContentItemDto::from(&item);
@@ -2754,8 +2765,12 @@ fn extract_zip(bytes: &[u8], dest: &std::path::Path) -> anyhow::Result<()> {
     let mut archive = zip::ZipArchive::new(cursor)?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let out_path = dest.join(file.name());
-        if file.name().ends_with('/') {
+        // The archive comes from another device: nothing may land outside `dest`.
+        let Some(relative) = file.enclosed_name() else {
+            anyhow::bail!("Unsafe path in archive (entry {i})");
+        };
+        let out_path = dest.join(relative);
+        if file.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
@@ -3425,6 +3440,39 @@ mod tests {
     fn rejects_png_bytes_read_as_text() {
         let lossy_png = "\u{fffd}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0\u{fffd}".to_string();
         assert!(clipboard_text_if_valid(lossy_png).is_none());
+    }
+
+    #[test]
+    fn folders_survive_the_zip_round_trip() {
+        let base = std::env::temp_dir().join(format!("fenix-hub-zip-{}", uuid::Uuid::new_v4()));
+        let source = base.join("cosas");
+        std::fs::create_dir_all(source.join("dentro")).unwrap();
+        std::fs::write(source.join("a.txt"), b"a").unwrap();
+        std::fs::write(source.join("dentro").join("ñ.txt"), b"b").unwrap();
+        let bytes = zip_directory(&source, "cosas").unwrap();
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_zip(&bytes, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("cosas/a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(out.join("cosas/dentro/ñ.txt")).unwrap(), b"b");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn an_archive_cannot_write_outside_the_chosen_folder() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("fenix-hub-zip-{}", uuid::Uuid::new_v4()));
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("../fuera.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"x").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        // Rejected or kept inside, but never next to the folder.
+        let _ = extract_zip(&bytes, &out);
+        assert!(!base.join("fuera.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
