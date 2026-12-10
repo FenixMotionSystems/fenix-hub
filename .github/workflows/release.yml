@@ -69,6 +69,9 @@ jobs:
           includeDebug: false
           includeRelease: true
           includeUpdaterJson: false
+          # En Windows el instalador es el de Inno Setup: el bundle NSIS de tauri se llamaba igual
+          # salvo en mayúsculas y GitHub trata los nombres de los assets sin distinguirlas.
+          args: ${{ matrix.platform == 'windows-latest' && '--bundles msi' || '' }}
 
       - name: build Windows installer (Inno Setup)
         if: matrix.platform == 'windows-latest'
@@ -88,7 +91,17 @@ jobs:
           & $iscc /Qp "/DVersion=$version" "/DExe=$exe" packaging\windows\fenixhub.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
-          # The one from tauri-action only differs in casing: keep a single setup.
-          gh release delete-asset $tag "FenixHub_${version}_x64-setup.exe" --yes
-          gh release upload $tag "packaging/release-output/FenixHub_${version}_x64-Setup.exe" --clobber
+          # GitHub compara los nombres de los assets sin distinguir mayúsculas, así que si la
+          # release ya tiene una variante (..._-setup.exe de tauri o un ...-Setup.exe de una
+          # ejecución anterior) hay que borrarla antes o la subida falla con already_exists.
+          $name = "FenixHub_${version}_x64-Setup.exe"
+          # -eq en PowerShell compara texto sin distinguir mayúsculas: coge las dos variantes.
+          $previous = @(gh release view $tag --json assets --template '{{range .assets}}{{.name}}{{"\n"}}{{end}}' |
+            Where-Object { $_ -eq $name })
+          if ($LASTEXITCODE -ne 0) { throw "Could not read release $tag" }
+          foreach ($asset in $previous) {
+            gh release delete-asset $tag $asset --yes
+            if ($LASTEXITCODE -ne 0) { throw "Could not delete asset $asset" }
+          }
+          gh release upload $tag "packaging/release-output/$name" --clobber
           if ($LASTEXITCODE -ne 0) { throw "Upload failed" }
